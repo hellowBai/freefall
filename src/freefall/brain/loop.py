@@ -2073,6 +2073,14 @@ class Brain:
             if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
                 continue
             checked_seq = f.seq
+            # Semantic keyframes: a delta frame is a follow-up to a change we
+            # already planned on (the client patches only the changed region),
+            # so asking "needs replan" on it would waste a model call. Only a
+            # key frame carries the full context a replan decision needs.
+            if f.meta.get("should_plan") is False:
+                self.replans_skipped += 1
+                self._log("replan_skipped", frame_seq=f.seq, why="delta frame (not a semantic keyframe)")
+                continue
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
             if self._already_changing(f) and await self._same_elements(f, base):

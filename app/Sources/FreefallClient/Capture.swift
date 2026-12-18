@@ -6,6 +6,22 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+/// Encoding of the binary video channel. `jpeg` keeps the original protocol
+/// (full JPEG on every sent frame); `h265` uses VideoToolbox and sends key /
+/// delta access units. Both carry semantic keyframes.
+public enum CaptureCodec: String, Sendable {
+    case jpeg
+    case h265
+}
+
+/// Role of a frame in the semantic-keyframe cadence.
+/// `key` carries a complete picture and the AX element table; the brain plans
+/// on it. `delta` only updates pixels and must never trigger a plan.
+public enum FrameRole: String, Sendable {
+    case key
+    case delta
+}
+
 /// One encoded screen frame, ready for the wire.
 public struct CapturedFrame: Sendable {
     public var jpeg: Data
@@ -24,12 +40,22 @@ public struct CapturedFrame: Sendable {
     /// When ScreenCaptureKit captured the pixels (session clock, at most `ts`);
     /// nil when unknown, e.g. the gray placeholder frame.
     public var captured: Double?
+    /// Semantic role. Defaults to `.key` so callers that construct a frame by
+    /// hand (tests, gray placeholder frames) keep the legacy semantics.
+    public var role: FrameRole = .key
+    /// Wire kind of `payload` (or of `jpeg` when `payload` is nil).
+    public var mediaKind: MediaFrame.Kind = .jpeg
+    /// Non-JPEG payload (H.265 access unit or `[x,y,w,h][JPEG]` crop).
+    public var payload: Data?
+    /// Cadence declared to the brain so it can fall back to `seq % interval`.
+    public var keyInterval: Int = 1
 
+    public var wirePayload: Data { payload ?? jpeg }
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
         FrameMeta(seq: seq, width: width, height: height, display: display.id, scale: display.scale, changedRect: changedRect,
                   region: cropped ? [display.x, display.y, display.widthPt, display.heightPt] : nil, windows: windows,
-                  captured: captured.map { min($0, ts) })
+                  captured: captured.map { min($0, ts) }, frameRole: role.rawValue, keyInterval: keyInterval)
     }
 }
 
@@ -37,6 +63,15 @@ public struct CaptureOptions: Sendable {
     public var maxFPS: Double = 4
     public var maxEdge: Int = 1280
     public var jpegQuality: Double = 0.7
+    /// `jpeg`: every sent frame is a full JPEG (original protocol).
+    /// `h265`: semantic keyframes are HEVC IDR access units, other frames are
+    /// HEVC deltas. The brain decodes both back to JPEG for the model.
+    public var codec: CaptureCodec = .jpeg
+    /// Every Nth sent frame is a semantic keyframe (full picture + AX table).
+    /// 1 keeps the original behaviour: all frames are keyframes.
+    public var keyInterval: Int = 8
+    /// Target bitrate for the H.265 channel, bits per second.
+    public var h265Bitrate: Int = 1_500_000
     /// Send at least one frame this often even when nothing changed (s).
     public var heartbeat: Double = 1.0
     /// Let the model see Freefall's own windows (overlay, popover).
@@ -74,6 +109,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     let queue = DispatchQueue(label: "freefall.capture")
     var gate = FrameGate()
+    // H.265 channel state, all touched on the capture queue only.
+    var h265: H265Encoder?
+    var h265Size: (width: Int, height: Int)?
+    /// The next frame must be a complete keyframe (session start, restart,
+    /// display or crop change). A delta before a key has no baseline to patch.
+    var forceKey = true
     var seq: UInt32 = 0
     var lastSent: Double = -1
     let ci = CIContext(options: [.cacheIntermediates: false])
@@ -175,6 +216,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped { throw Self.stoppedError }
         try await s.startCapture()
         stream = s
+        forceKey = true  // the brain needs a full frame to start patching
         lastRegionCheck = clock.now()
         queue.async { [self] in
             snapshotFilter = filter
@@ -331,6 +373,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.filterGeneration &+= 1
                 self.regionSince = applied
                 self.gate.reset()
+                self.forceKey = true  // new geometry: old delta baseline is stale
                 self.movingTo = nil
                 self.moveFailReported = nil
                 self.onLog?("capture region \(Self.describe(move.area)) on display \(move.full.id)")
@@ -372,6 +415,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.display = next
                     self.regionSince = applied
                     self.gate.reset()
+                    self.forceKey = true  // new geometry: old delta baseline is stale
                 }
                 self.regionPending = false
             }
@@ -614,28 +658,32 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {
         guard !stopped else { return }
-        let jpeg: Data?
+        let redacted: CIImage
+        var maskRects: [[Int]]?
         var windows: Int?
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
             guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
-                                            width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
-            else { return }
-            windows = out.windows
-            jpeg = out.jpeg
+            redacted = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
+            let rects = CaptureSource.maskRects(windows: appWindows(id.pid),
+                                                mapping: Mapping(shotW: width, shotH: height, display: area))
+            guard !rects.isEmpty else { return }
+            maskRects = rects
+            windows = rects.count
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
         } else {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
+            redacted = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
         }
-        guard let jpeg, !stopped else { return }
-        send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured)
+        // Both encoders get the SAME masked pixels: H.265 never bypasses the
+        // password / Private-mode mask.
+        let image = maskRects.map { Self.masked(redacted, rects: $0, height: height) } ?? redacted
+        guard let jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci), !stopped else { return }
+        send(jpeg, image: image, width: width, height: height, changed: changed, area: area,
+             windows: windows, captured: captured)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -698,13 +746,114 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return out
     }
 
-    func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil) {
+    /// Pick the wire payload for one frame and hand it to the session.
+    ///
+    /// A semantic keyframe is a full picture: full JPEG, or an HEVC IDR when
+    /// `--codec h265`. A delta carries only what changed: `[x,y,w,h][JPEG of
+    /// the crop]`, or an HEVC P-frame. The JSON metadata always states the
+    /// role so the brain never plans on a delta.
+    func send(_ jpeg: Data, image: CIImage, width: Int, height: Int, changed: [Int]?,
+              area: DisplayGeometry, windows: Int?, captured: Double? = nil) {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
         framesSent += 1
-        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
-                              cropped: area != fullDisplay, windows: windows, captured: captured))
+        let interval = max(1, options.keyInterval)
+        let isKey = forceKey || (seq - 1) % UInt32(interval) == 0
+        forceKey = false
+
+        var kind: MediaFrame.Kind = .jpeg
+        var payload: Data?
+        if options.codec == .h265 {
+            if let au = encodeH265(image, width: width, height: height, forceKey: isKey, seq: seq) {
+                if isKey {
+                    // An IDR is required for a semantic keyframe: a P-frame
+                    // here has no baseline on the brain. Fall back to JPEG.
+                    if au.isKeyframe { kind = .h265Key; payload = au.data }
+                } else {
+                    kind = au.isKeyframe ? .h265Key : .h265Delta
+                    payload = au.data
+                }
+            }
+        }
+        if payload == nil, !isKey,
+           let rect = cropRect(changed, width: width, height: height),
+           let crop = Self.cropJPEG(jpeg, rect: rect, quality: options.jpegQuality) {
+            kind = .jpegCrop
+            payload = Self.encodeCrop(rect: rect, jpeg: crop)
+        }
+        // No crop (heartbeat with no change) or a failed encode: a full JPEG
+        // is still sent, but its metadata marks it a delta so no replan fires.
+        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height,
+                              display: area, changedRect: changed, cropped: area != fullDisplay,
+                              windows: windows, captured: captured, role: isKey ? .key : .delta,
+                              mediaKind: kind, payload: payload, keyInterval: interval))
+    }
+
+    /// Clamp the change detector's rectangle to this frame. Nil means there
+    /// is no useful region (an unchanged heartbeat): send a full frame.
+    func cropRect(_ changed: [Int]?, width: Int, height: Int) -> [Int]? {
+        guard let changed, changed.count == 4, width > 0, height > 0 else { return nil }
+        let x = max(0, min(changed[0], width - 1))
+        let y = max(0, min(changed[1], height - 1))
+        let w = min(max(1, changed[2]), width - x)
+        let h = min(max(1, changed[3]), height - y)
+        return [x, y, w, h]
+    }
+
+    /// Lazy, size-bound VideoToolbox encoder shared by the capture queue.
+    func encodeH265(_ image: CIImage, width: Int, height: Int, forceKey: Bool, seq: UInt32) -> H265Encoder.EncodedFrame? {
+        if h265 == nil || h265Size?.width != width || h265Size?.height != height {
+            h265 = nil  // deinit invalidates the old session
+            let encoder = H265Encoder(options: .init(width: width, height: height,
+                                                     keyInterval: max(1, options.keyInterval),
+                                                     bitrate: options.h265Bitrate))
+            guard encoder.start() else {
+                onLog?("h265 encoder unavailable (\(encoder.diagnostics)); using JPEG frames")
+                return nil
+            }
+            h265 = encoder
+            h265Size = (width, height)
+        }
+        guard let encoder = h265 else { return nil }
+        if forceKey { encoder.requestKeyframe() }
+        guard let pb = Self.pixelBuffer(from: image, width: width, height: height, context: ci) else { return nil }
+        return encoder.encode(pb, pts: CMTime(value: Int64(seq), timescale: 1000))
+    }
+
+    /// Render masked pixels into a CVPixelBuffer VideoToolbox can encode.
+    static func pixelBuffer(from image: CIImage, width: Int, height: Int, context: CIContext) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
+                                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                  attrs as CFDictionary, &pb) == noErr, let out = pb else { return nil }
+        CVPixelBufferLockBaseAddress(out, [])
+        context.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: nil)
+        CVPixelBufferUnlockBaseAddress(out, [])
+        return out
+    }
+
+    /// `[4 x int32 BE: x, y, w, h][crop JPEG]` — exactly what the brain's
+    /// `frame_codec.decode_crop` expects. Self-contained: no JSON needed.
+    static func encodeCrop(rect: [Int], jpeg: Data) -> Data {
+        var out = Data(capacity: 16 + jpeg.count)
+        for v in rect.prefix(4) {
+            var n = Int32(v).bigEndian
+            withUnsafeBytes(of: &n) { out.append(contentsOf: $0) }
+        }
+        out.append(jpeg)
+        return out
+    }
+
+    /// Crop a full JPEG without re-reading the screen. The rect is in frame
+    /// pixels with a top-left origin, the same space as `changed_rect`.
+    static func cropJPEG(_ jpeg: Data, rect: [Int], quality: Double) -> Data? {
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let full = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let r = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+        guard let cg = full.cropping(to: r) else { return nil }
+        return Self.jpeg(cg, quality: quality)
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

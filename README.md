@@ -168,6 +168,40 @@ flowchart LR
 - **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
 - **Out of your way.** The app acts in Background mode by default and asks only before sending, deleting, paying or entering a password. Esc twice stops everything. The command line stays dry-run unless you pass `--live`. See [Safety](#safety).
 
+### Semantic keyframes and H.265 capture
+
+This fork splits the screen stream into **semantic keyframes** and **deltas**. A keyframe is a complete picture plus the Accessibility element table — the frame the planner reasons on. Between keyframes only the changed rectangle is sent, so the brain patches its last full picture instead of paying for a full frame each time. Deltas never trigger a model call on their own.
+
+The headless client exposes two switches:
+
+```bash
+freefall-client connect --codec jpeg --key-interval 8    # default: full JPEG key + crop-JPEG deltas
+freefall-client connect --codec h265 --key-interval 8    # VideoToolbox HEVC key/delta access units
+```
+
+`--codec h265` encodes on the Apple media engine and is automatically skipped (falling back to JPEG) if VideoToolbox is unavailable. Both encoders receive the same password-masked / Private-mode-masked pixels. The first frame, a session restart, a resize or a display switch always forces a keyframe, so a delta can never arrive without a baseline.
+
+The binary wire keeps the original 13-byte header `[kind:u8][ts:f64 BE][seq:u32 BE]` and adds three kinds next to `jpeg=0x01`, `pcm16=0x02`, `voice=0x03`:
+
+| Kind | Value | Payload |
+| --- | --- | --- |
+| `h265Key` | `0x04` | Annex-B HEVC access unit (VPS/SPS/PPS + IDR) |
+| `h265Delta` | `0x05` | Annex-B HEVC P-frame referencing the last keyframe |
+| `jpegCrop` | `0x06` | `[x,y,w,h : 4 x int32 BE][JPEG of that region]` |
+
+`media.frame.meta` additionally carries `frame_role` (`key` / `delta`) and `key_interval`; the brain falls back to `seq % key_interval` when an older client omits the role. An undecodable video frame is dropped, never shown to the model as garbage.
+
+Everything also runs without a cloud key. Ollama is already a supported provider, so a fully local loop is:
+
+```bash
+ollama pull qwen3-vl:8b
+freefall serve --provider ollama:qwen3-vl:8b --decider local
+# in a second terminal:
+freefall-client connect --codec h265 --key-interval 8
+```
+
+No screen pixels leave the machine in that setup; the planner reads the same frames and element tables as with a hosted provider.
+
 ## Command line
 
 `make app` (or `make brain-only` to skip the app) puts the `freefall` command in `.venv`. To install by hand instead:

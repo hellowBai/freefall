@@ -461,8 +461,15 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
     public var captured: Double?
+    /// Semantic keyframe role. "key" = full picture + AX table, plan on it;
+    /// "delta" = changed region only, never triggers a replan. Nil keeps the
+    /// legacy behaviour (every JPEG frame is a full frame).
+    public var frame_role: String?
+    /// Every N frames is a semantic keyframe. Sent on the first frame and on
+    /// change; the brain uses it as a fallback when `frame_role` is absent.
+    public var key_interval: Int?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
-                windows: Int? = nil, captured: Double? = nil) {
+                windows: Int? = nil, captured: Double? = nil, frameRole: String? = nil, keyInterval: Int? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -472,6 +479,8 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.region = region
         self.windows = windows
         self.captured = captured
+        self.frame_role = frameRole
+        self.key_interval = keyInterval
     }
 }
 

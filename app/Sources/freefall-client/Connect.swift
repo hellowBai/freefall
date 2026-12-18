@@ -28,6 +28,14 @@ enum Connect {
         cfg.captureMode = capture
         if let c = args.options["confirmations"] { cfg.confirmations = (c != "off") }
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
+        if let c = args.options["codec"] {
+            guard let codec = CaptureCodec(rawValue: c.lowercased()) else { fail("unknown --codec '\(c)' (jpeg|h265)") }
+            cfg.capture.codec = codec
+        }
+        if let k = args.options["key-interval"].flatMap(Int.init) {
+            guard (1...600).contains(k) else { fail("--key-interval must be between 1 and 600") }
+            cfg.capture.keyInterval = k
+        }
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
@@ -59,6 +67,7 @@ enum Connect {
         var frames = 0
         s.events.log = log
         if cfg.captureEnabled {
+            log("capture codec=\(cfg.capture.codec.rawValue) key-interval=\(cfg.capture.keyInterval): every \(cfg.capture.keyInterval)th frame is a semantic keyframe")
             log(capture == .screen
                 ? "capture: the whole screen (every window) goes to the brain and its models; --capture app --target-app NAME sends one app only"
                 : "capture: Private mode, only \(args.app ?? "?")'s windows")

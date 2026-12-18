@@ -29,6 +29,13 @@ from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
+from ..capture.frame_codec import (
+    H265Decoder,
+    MediaKind,
+    decode_crop,
+    patch_region,
+    should_plan,
+)
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -266,6 +273,14 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
+        # H.265 + semantic keyframe channel. Lazily created: a JPEG-only
+        # session never pays for a decoder. `_keyframe_jpeg` is the last full
+        # frame a delta patches onto; `_key_interval` comes from the client's
+        # frame metadata (default 1 = every frame is a keyframe, the legacy
+        # behaviour).
+        self._h265: H265Decoder | None = None
+        self._keyframe_jpeg: bytes | None = None
+        self._key_interval: int = 1
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
@@ -546,11 +561,48 @@ class Session:
             self.audio.extend(payload)
             self.feed_early(payload)
             return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        if kind not in MediaKind.ALL or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
+        frame_role = None
+        if kind in MediaKind.VIDEO:
+            # H.265 access unit -> JPEG. Keyframes refresh the patch baseline;
+            # delta frames that cannot decode are dropped, never fed as garbage.
+            if self._h265 is None:
+                self._h265 = H265Decoder(jpeg_quality=self.cfg.jpeg_quality)
+            decoded = self._h265.decode(payload)
+            if decoded is None:
+                return
+            payload = decoded.jpeg
+            frame_role = "key" if kind == MediaKind.H265_KEY or decoded.is_keyframe else "delta"
+            if frame_role == "key":
+                self._keyframe_jpeg = payload
+            elif self._keyframe_jpeg is not None:
+                # A P frame already carries the full picture after decode; keep
+                # the baseline current so a later jpegCrop delta patches right.
+                self._keyframe_jpeg = payload
+        elif kind == MediaKind.JPEG_CROP:
+            # Delta frame: payload = [x,y,w,h BE int32][crop JPEG]. Patch onto
+            # the last keyframe so the model always sees a full picture. The
+            # rect is self-contained (the JSON meta envelope arrives separately
+            # and may lag the binary frame).
+            crop = decode_crop(payload)
+            if crop is None or self._keyframe_jpeg is None:
+                return  # no baseline yet: wait for the next keyframe
+            rect, crop_jpeg = crop
+            patched = patch_region(self._keyframe_jpeg, crop_jpeg, rect, quality=self.cfg.jpeg_quality)
+            if patched is None:
+                return
+            payload = patched
+            frame_role = "delta"
+        else:
+            # Original JPEG frame (kind 1) is a full frame and refreshes the
+            # baseline, so a later jpegCrop delta patches onto current pixels.
+            self._keyframe_jpeg = payload
+            frame_role = "key"
+
         previous = self._validated_jpeg
         if previous is not None and payload == previous[0]:
             payload, w, h = previous
@@ -585,6 +637,9 @@ class Session:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
+        if frame_role is not None:
+            meta["frame_role"] = frame_role
+            meta["should_plan"] = should_plan(frame_role, self._key_interval, seq)
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         self.ring.push(
@@ -745,6 +800,20 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # Semantic keyframe cadence. An explicit role wins;
+                        # otherwise the client can just declare the interval
+                        # and we fall back to seq % interval.
+                        role = d.get("frame_role")
+                        if role in ("key", "delta"):
+                            f.meta["frame_role"] = role
+                            f.meta["should_plan"] = role == "key"
+                        interval = d.get("key_interval")
+                        if type(interval) is int and 1 <= interval <= 600:
+                            self._key_interval = interval
+                        if "frame_role" in f.meta:
+                            f.meta["should_plan"] = should_plan(
+                                f.meta["frame_role"], self._key_interval, f.seq
+                            )
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.

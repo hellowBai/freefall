@@ -43,8 +43,13 @@ def test_heartbeat_reuses_only_the_jpeg(session):
     assert (latest.seq, latest.t, latest.changed) == (2, 11.0, False)
     assert (latest.width, latest.height) == (160, 90)
     assert latest.jpeg is first.jpeg and latest.jpeg == jpeg
-    assert first.meta == {"client_ts": 0.25, "display": 0}
-    assert latest.meta == {"client_ts": 0.5, "display": 3, "changed_rect": [], "meta_received": True}
+    # A full JPEG is a semantic keyframe: the brain marks it as one even when
+    # the client sends no explicit frame_role (older clients keep working).
+    assert first.meta == {"client_ts": 0.25, "display": 0, "frame_role": "key", "should_plan": True}
+    assert latest.meta == {
+        "client_ts": 0.5, "display": 3, "changed_rect": [], "meta_received": True,
+        "frame_role": "key", "should_plan": True,
+    }
     assert (session.ring.changes, session.ring.last_changed_t) == (1, 10.0)
 
 

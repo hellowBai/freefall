@@ -705,14 +705,23 @@ public final class ClientSession {
         // A frame goes out: whatever held frames before (even a capture that
         // was restarted while holding) is over.
         if framesHeld != nil { heldFrames(nil, since: 0) }
-        connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
+        connection.send(media: MediaFrame(kind: f.mediaKind, ts: f.ts, seq: f.seq, payload: f.wirePayload))
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
         events.frame(f)
-        refreshElements(seq: f.seq, mapping: f.mapping)
+        // Semantic keyframe: send a fresh AX table with the picture. A delta
+        // only reuses the table already sent with the last keyframe; a short
+        // `unchanged` note keeps the brain's frame -> table mapping current
+        // without paying for another Accessibility read on every delta.
+        if f.role == .key {
+            refreshElements(seq: f.seq, mapping: f.mapping)
+        } else if let last = lastTable {
+            send(EventType.axElements, AXElements(table: last.id, frameSeq: f.seq, frame: last.size,
+                                                  elements: nil, unchanged: true))
+        }
     }
 
     // MARK: element tables (ax.elements)

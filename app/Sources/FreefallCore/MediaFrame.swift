@@ -9,6 +9,19 @@ public struct MediaFrame: Equatable, Sendable {
         case pcm16 = 0x02
         /// Brain -> client: the live agent's voice, PCM16 24 kHz mono.
         case voice = 0x03
+        /// Semantic keyframe: a full H.265 access unit (Annex-B, with
+        /// SPS/PPS) covering the whole screen. The brain plans on this frame.
+        case h265Key = 0x04
+        /// H.265 P-frame referencing the last keyframe. Patched/decoded into
+        /// a full picture but never triggers a replan on its own.
+        case h265Delta = 0x05
+        /// Lightweight delta: payload = [x,y,w,h as 4 big-endian Int32][JPEG of
+        /// the changed region]. Self-contained so the brain can patch it onto
+        /// the last keyframe without waiting for the JSON meta envelope.
+        case jpegCrop = 0x06
+
+        /// Media kinds that carry a video access unit rather than a still.
+        public static var videoKinds: Set<Kind> { [.h265Key, .h265Delta] }
     }
 
     public static let headerSize = 13
