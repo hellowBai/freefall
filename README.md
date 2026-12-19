@@ -7,7 +7,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/hellowBai/freefall/actions/workflows/ci.yml"><img src="https://github.com/hellowBai/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-preview-0078D4" alt="Windows preview">
@@ -15,6 +15,10 @@
 </p>
 
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+
+> **This fork — [`hellowBai/freefall`](https://github.com/hellowBai/freefall)** — adds an **H.265 + semantic-keyframe screen channel** on top of upstream Freefall: full frames become semantic keyframes (picture + Accessibility table), only the changed rectangle is sent between them, and deltas never trigger a model call. See [Semantic keyframes and H.265 capture](#semantic-keyframes-and-h265-capture). Everything else is upstream Freefall.
+>
+> The release assets and the one-line installer below still point at upstream and do **not** include this fork's changes. To get the H.265 / semantic-keyframe code, build from source with the fork URL below.
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
@@ -53,7 +57,7 @@ Homebrew is not published yet. Use the one-line installer or the DMG above.
 From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
+git clone https://github.com/hellowBai/freefall && cd freefall
 make app                      # Python brain in .venv + Freefall.app, one command
 open app/build/Freefall.app
 ```
@@ -76,7 +80,7 @@ Steps for the agent:
 ```bash
 curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh      # checks the SHA-256, installs Freefall.app, opens it
 # or, from source:
-git clone https://github.com/walidboulanouar/freefall && cd freefall && make app && open app/build/Freefall.app
+git clone https://github.com/hellowBai/freefall && cd freefall && make app && open app/build/Freefall.app
 ```
 
 Steps for you, in the Freefall window that opens:
